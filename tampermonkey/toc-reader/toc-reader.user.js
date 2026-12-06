@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         网页目录阅读器 (TOC Reader) 
 // @namespace    https://github.com/JBC-JJM/chrome-toc-extension
-// @version      1.10.0
-// @description  自动提取网页标题结构，生成悬浮目录面板，支持点击跳转、拖拽移动、记忆位置大小、窗口缩放跟随定位、智能隐藏防闪烁、边界防越界、SPA适配
+// @version      1.11.0
+// @description  自动提取网页标题结构，生成悬浮目录面板，白名单控制启用站点，支持点击跳转、拖拽移动、记忆位置大小、窗口缩放跟随定位、智能隐藏防闪烁、边界防越界、SPA适配
 // @author       JBC-JJM
 // @match        *://*/*
 // @grant        GM_addStyle
@@ -27,7 +27,8 @@
   const SIZE_KEY = 'toc_reader_size';
   const TOGGLE_POS_KEY = 'toc_reader_toggle_pos';
   const SITE_VISIBLE_KEY = 'toc_reader_site_visible_';
-  const EXCLUDED_DOMAINS_KEY = 'toc_reader_excluded_domains';
+  const ENABLED_DOMAINS_KEY = 'toc_reader_enabled_domains';          // 白名单：列出的站点才启用
+  const LEGACY_EXCLUDED_DOMAINS_KEY = 'toc_reader_excluded_domains'; // 旧版黑名单，仅用于迁移提示
 
   // ─── 动态存储键（针对当前域名独立记录） ───────────────────────────────────────────
   function getSitePositionKey() { return POSITION_KEY + '_' + location.hostname; }
@@ -545,6 +546,15 @@
     return tree;
   }
 
+  // 单根模式：整页只有一个一级标题（通常就是文章大标题），其余全是它的子标题。
+  // 这种情况下如果还让根节点可折叠，“全部折叠”会把整篇目录收成一行 H1，什么都看不到。
+  // 所以单根时：根节点保留展示但不可折叠，折叠只作用于子标题层级。
+  var singleRootMode = false;
+
+  function isSingleRootTree(tree) {
+    return tree.length === 1 && tree[0].children.length > 0;
+  }
+
   function renderToc() {
     var body = document.getElementById('toc-body');
     if (!body) return;
@@ -554,6 +564,7 @@
       return;
     }
     treeData = buildTocTree(headingData);
+    singleRootMode = isSingleRootTree(treeData);
     renderTree(treeData, body, 0);
   }
 
@@ -564,9 +575,12 @@
       item.dataset.level = node.level;
       item.dataset.id = node.id;
 
+      // 单根模式下根节点不可折叠：不给折叠按钮，避免把整篇目录收成一行
+      var lockRoot = singleRootMode && depth === 0;
+
       var collapseBtn = document.createElement('span');
       collapseBtn.className = 'toc-collapse-btn';
-      if (node.children.length > 0) {
+      if (node.children.length > 0 && !lockRoot) {
         collapseBtn.innerHTML = '\u25BC';
         collapseBtn.title = '\u6298\u53E0/\u5C55\u5F00';
         collapseBtn.addEventListener('click', function (e) {
@@ -898,43 +912,93 @@
     });
   }
 
-  // ─── 排除域名管理 ──────────────────────────────────────────────────────────────
-  function getExcludedDomains() {
-    return GM_getValue(EXCLUDED_DOMAINS_KEY, []);
+  // ─── 白名单域名管理 ────────────────────────────────────────────────────────────
+  // 语义（严格白名单）：只有列表里的站点才显示目录面板。
+  // 列表为空 = 全站停用。升级后需要在各站点通过菜单逐个加入白名单，
+  // 菜单命令在任何站点都会注册，是找回面板的入口。
+  function getEnabledDomains() {
+    var list = GM_getValue(ENABLED_DOMAINS_KEY, null);
+    if (!Array.isArray(list)) list = [];
+    return list;
   }
-  function addExcludedDomain(domain) {
-    var list = getExcludedDomains();
-    if (list.indexOf(domain) === -1) { list.push(domain); GM_setValue(EXCLUDED_DOMAINS_KEY, list); }
+  function setEnabledDomains(list) {
+    GM_setValue(ENABLED_DOMAINS_KEY, list);
   }
-  function removeExcludedDomain(domain) {
-    var list = getExcludedDomains();
-    list = list.filter(function (d) { return d !== domain; });
-    GM_setValue(EXCLUDED_DOMAINS_KEY, list);
+  function isDomainEnabled(domain) {
+    return getEnabledDomains().indexOf(domain || location.hostname) !== -1;
   }
-  function isDomainExcluded() {
-    var domain = location.hostname;
-    return getExcludedDomains().indexOf(domain) !== -1;
+  function addEnabledDomain(domain) {
+    var list = getEnabledDomains();
+    if (list.indexOf(domain) === -1) { list.push(domain); setEnabledDomains(list); }
+  }
+  function removeEnabledDomain(domain) {
+    setEnabledDomains(getEnabledDomains().filter(function (d) { return d !== domain; }));
+  }
+
+  function getLegacyExcludedDomains() {
+    var list = GM_getValue(LEGACY_EXCLUDED_DOMAINS_KEY, null);
+    return Array.isArray(list) ? list : [];
+  }
+
+  // 旧黑名单 → 白名单一次性迁移。
+  // 黑名单记的是“不想用的站点”，没有记录等价于“全部站点”，没法反推用户想要哪些，
+  // 所以这里只做提示与清理，不擅自生成白名单内容。
+  function migrateLegacyExcludedDomains() {
+    if (GM_getValue('toc_reader_whitelist_migrated', false)) return false;
+    var legacy = getLegacyExcludedDomains();
+    GM_setValue('toc_reader_whitelist_migrated', true);
+    if (legacy.length > 0 && getEnabledDomains().length === 0) {
+      GM_setValue('toc_reader_legacy_excluded_backup', legacy); // 留个备份，方便用户核对
+      return true;
+    }
+    return false;
+  }
+
+  // 严格白名单升级后首次访问时的引导：告诉用户面板为什么不见了、怎么加回来
+  function maybeShowWhitelistGuide() {
+    if (GM_getValue('toc_reader_whitelist_guide_shown', false)) return;
+    GM_setValue('toc_reader_whitelist_guide_shown', true);
+    if (getEnabledDomains().length > 0) return;
+    setTimeout(function () {
+      showToast('已切换为白名单模式：打开油猴菜单 →「加入白名单」即可在本站启用目录', 6000);
+    }, 800);
   }
 
   // ─── 菜单命令 ─────────────────────────────────────────────────────────────────
   function initMenu() {
     if (typeof GM_registerMenuCommand !== 'function') return;
 
-    var excluded = isDomainExcluded();
-    var toggleCommandName = excluded ? '✅ 启用本站目录 (移除排除)' : '❌ 禁用本站目录 (加入排除)';
+    var enabled = isDomainEnabled(location.hostname);
+    var toggleCommandName = enabled ? '❌ 从白名单移除本站 (停用目录)' : '✅ 加入白名单 (启用本站目录)';
 
     GM_registerMenuCommand(toggleCommandName, function () {
-      if (excluded) {
-        removeExcludedDomain(location.hostname);
-        showToast('已启用本站目录，即将刷新页面');
+      if (enabled) {
+        removeEnabledDomain(location.hostname);
+        showToast('已从白名单移除，即将刷新页面');
       } else {
-        addExcludedDomain(location.hostname);
-        showToast('已禁用本站目录，即将刷新页面');
+        addEnabledDomain(location.hostname);
+        showToast('已加入白名单，即将刷新页面');
       }
       setTimeout(function() { location.reload(); }, 1000);
     });
 
-    if (excluded) return;
+    // 白名单管理
+    GM_registerMenuCommand('📋 查看白名单站点', function () {
+      var list = getEnabledDomains();
+      if (list.length === 0) {
+        showToast('白名单为空：当前全站停用', 2600);
+      } else {
+        showToast('白名单 (' + list.length + '): ' + list.join('、'), 4000);
+      }
+    });
+
+    GM_registerMenuCommand('🗑️ 清空白名单 (全站停用)', function () {
+      setEnabledDomains([]);
+      showToast('白名单已清空，全站停用，即将刷新页面');
+      setTimeout(function() { location.reload(); }, 1000);
+    });
+
+    if (!enabled) return;
 
     GM_registerMenuCommand('\u4E3B\u9898: \u8DDF\u968F\u7CFB\u7EDF', function () { setTheme('auto'); });
     GM_registerMenuCommand('\u4E3B\u9898: \u4EAE\u8272', function () { setTheme('light'); });
@@ -995,8 +1059,20 @@
   function init() {
     initMenu();
 
+    // 旧黑名单存档迁移提示（只提示一次，不擅自改写用户的白名单）
+    if (migrateLegacyExcludedDomains()) {
+      setTimeout(function () {
+        showToast('已切换为白名单模式；旧的排除列表已备份，如需沿用请重新加入白名单', 5000);
+      }, 1200);
+    }
+
+    // 面板未启用时也要给出找回入口（严格白名单下默认全站停用）
+    if (!isDomainEnabled(location.hostname)) {
+      maybeShowWhitelistGuide();
+      return;
+    }
+
     if (document.getElementById(PANEL_ID)) return;
-    if (isDomainExcluded()) return;
 
     var panel = buildPanel();
     var toggle = buildToggleBtn();
@@ -1047,21 +1123,46 @@
     });
 
     document.getElementById('toc-lock-btn').addEventListener('click', function () {
-      addExcludedDomain(location.hostname);
+      removeEnabledDomain(location.hostname);
       document.getElementById(PANEL_ID).remove();
       document.getElementById(TOGGLE_ID).remove();
-      showToast('\u5DF2\u7981\u6B62\u5728\u672C\u7AD9\u542F\u7528\uFF0C\u53EF\u901A\u8FC7\u83DC\u5355\u6062\u590D');
+      showToast('\u5DF2\u4ECE\u767D\u540D\u5355\u79FB\u9664\u672C\u7AD9\uFF0C\u53EF\u901A\u8FC7\u83DC\u5355\u91CD\u65B0\u542F\u7528');
     });
 
     document.getElementById('toc-refresh-btn').addEventListener('click', refreshHeadings);
 
     document.getElementById('toc-collapse-btn').addEventListener('click', function () {
-      var allCollapsed = document.querySelectorAll('.toc-children.collapsed').length > 0;
-      document.querySelectorAll('.toc-children').forEach(function (el) { el.classList.toggle('collapsed', !allCollapsed); });
+      // 单根模式下根节点的子容器保持展开，只折叠根以下的层级
+      var collapsed = document.querySelectorAll('.toc-children.collapsed').length > 0;
+
+      // 收集可折叠容器（单根模式排除根层容器）
+      var rootChildrenContainer = null;
+      if (singleRootMode) {
+        var rootItem = document.querySelector('#toc-body > .toc-item');
+        if (rootItem) {
+          var next = rootItem.nextElementSibling;
+          if (next && next.classList.contains('toc-children')) rootChildrenContainer = next;
+        }
+      }
+      var targets = Array.prototype.filter.call(
+        document.querySelectorAll('.toc-children'),
+        function (el) { return el !== rootChildrenContainer; }
+      );
+
+      // 单根且子标题全平铺时没有可折叠的层级，给出准确提示而不是假装折叠了
+      if (targets.length === 0) {
+        showToast('当前目录只有一层子标题，没有可折叠的层级');
+        return;
+      }
+
+      targets.forEach(function (el) { el.classList.toggle('collapsed', !collapsed); });
       document.querySelectorAll('.toc-collapse-btn').forEach(function (btn) {
-        if (!btn.classList.contains('empty')) btn.classList.toggle('collapsed', !allCollapsed);
+        if (!btn.classList.contains('empty')) btn.classList.toggle('collapsed', !collapsed);
       });
-      showToast(allCollapsed ? '\u5DF2\u5168\u90E8\u5C55\u5F00' : '\u5DF2\u5168\u90E8\u6298\u53E0');
+
+      // 单根模式下“折叠”实际只折叠了子标题，文案上说得准确些
+      if (collapsed) showToast('\u5DF2\u5168\u90E8\u5C55\u5F00');
+      else showToast(singleRootMode ? '\u5DF2\u6298\u53E0\u5B50\u6807\u9898' : '\u5DF2\u5168\u90E8\u6298\u53E0');
     });
 
     document.getElementById('toc-theme-btn').addEventListener('click', cycleTheme);
